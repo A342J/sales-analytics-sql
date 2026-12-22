@@ -1,0 +1,118 @@
+"""Runs every SQL file in sql/ on DuckDB, saves the results as CSV, draws charts and
+writes an insights report (results/INSIGHTS.md) with the key numbers.
+
+    python analysis/run_analysis.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import duckdb
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "analysis"))
+from generate_data import generate  # noqa: E402
+
+DATA, SQL, RESULTS = ROOT / "data", ROOT / "sql", ROOT / "results"
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    if not (DATA / "orders.csv").exists():
+        generate()
+    con = duckdb.connect()
+    for t in ("customers", "products", "orders", "order_lines"):
+        con.execute(f"create table {t} as select * from read_csv_auto('{(DATA / t).as_posix()}.csv')")
+    con.execute((SQL / "00_sales_view.sql").read_text())
+    return con
+
+
+def run_all(con) -> dict:
+    RESULTS.mkdir(exist_ok=True)
+    frames = {}
+    for f in sorted(SQL.glob("0[1-9]_*.sql")):
+        df = con.execute(f.read_text()).df()
+        df.to_csv(RESULTS / f"{f.stem}.csv", index=False)
+        frames[f.stem] = df
+        print(f"{f.stem}: {len(df)} rows")
+    return frames
+
+
+def charts(frames: dict) -> None:
+    m = frames["01_monthly_revenue"]
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.bar(m["order_month"].dt.strftime("%Y-%m"), m["revenue"] / 1000, color="#3b6ea5")
+    ax.set_title("Monthly revenue (thousands)")
+    ax.tick_params(axis="x", rotation=60, labelsize=8)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(RESULTS / "monthly_revenue.png", dpi=120)
+    plt.close(fig)
+
+    c = frames["03_cohort_retention"]
+    pivot = c.pivot(index="cohort_month", columns="month_number", values="retention_pct").iloc[:-6]
+    fig, ax = plt.subplots(figsize=(8, 7))
+    im = ax.imshow(pivot.values, cmap="Blues", aspect="auto", vmin=0, vmax=25)
+    ax.set_yticks(range(len(pivot)), [d.strftime("%Y-%m") for d in pivot.index], fontsize=7)
+    ax.set_xticks(range(len(pivot.columns)), pivot.columns)
+    ax.set_xlabel("Months since first order")
+    ax.set_title("Cohort retention % (month 0 = 100%)")
+    fig.colorbar(im, ax=ax, label="retention % (scale capped at 25)")
+    fig.tight_layout()
+    fig.savefig(RESULTS / "cohort_retention.png", dpi=120)
+    plt.close(fig)
+
+    ch = frames["05_channel_performance"]
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    ax.barh(ch["acquisition_channel"], ch["revenue_per_customer"], color="#3b6ea5")
+    ax.invert_yaxis()
+    ax.set_title("Revenue per customer by acquisition channel")
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(RESULTS / "channel_performance.png", dpi=120)
+    plt.close(fig)
+
+
+def insights(frames: dict) -> None:
+    m = frames["01_monthly_revenue"]
+    m["year"] = m["order_month"].dt.year
+    by_year = m.groupby("year")["revenue"].sum()
+    yoy = 100 * (by_year.iloc[-1] - by_year.iloc[0]) / by_year.iloc[0]
+    q4 = m[m["order_month"].dt.month.isin([10, 11, 12])].groupby("year")["revenue"].sum()
+    q4_share = 100 * q4 / by_year
+    peak = m.loc[m["revenue"].idxmax()]
+    ch = frames["05_channel_performance"]
+    best, worst = ch.iloc[0], ch.iloc[-1]
+    rfm = frames["04_rfm_segments"]
+    champions = rfm[rfm["segment"] == "Champions"].iloc[0]
+    total_rfm_rev = rfm["total_revenue"].sum()
+    c = frames["03_cohort_retention"]
+    m1 = c[c["month_number"] == 1]["retention_pct"].mean()
+    mix = frames["06_category_region_mix"].iloc[0]
+
+    text = f"""# Key insights
+
+Numbers below are computed by `analysis/run_analysis.py` from the SQL results in this folder.
+
+1. **Growth:** revenue grew **{yoy:.1f}%** from {by_year.index[0]} ({by_year.iloc[0]:,.0f}) to {by_year.index[-1]} ({by_year.iloc[-1]:,.0f}).
+2. **Seasonality:** Q4 (Oct–Dec) brings **{q4_share.iloc[-1]:.1f}%** of {by_year.index[-1]} revenue. The peak month was **{peak['order_month']:%B %Y}** ({peak['revenue']:,.0f}). Plan stock and campaigns for Q4.
+3. **Channel quality:** **{best['acquisition_channel']}** customers are worth **{best['revenue_per_customer']:,.2f}** each, with a {best['repeat_rate_pct']}% repeat rate. **{worst['acquisition_channel']}** customers are worth {worst['revenue_per_customer']:,.2f}, with a {worst['repeat_rate_pct']}% repeat rate. Budget could shift towards the higher-value channel.
+4. **Loyalty:** "Champions" are **{champions['customers']:,}** customers but bring **{100 * champions['total_revenue'] / total_rfm_rev:.1f}%** of revenue. Protect them with loyalty offers.
+5. **Retention:** on average only **{m1:.1f}%** of a cohort orders again in the month after their first order. Improving onboarding and follow-up emails is the biggest growth lever.
+6. **Category mix:** **{mix['category']}** is the largest category, with {mix['share_pct']}% of revenue.
+
+The data is synthetic, generated by `analysis/generate_data.py` with realistic patterns.
+"""
+    (RESULTS / "INSIGHTS.md").write_text(text, encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    con = connect()
+    frames = run_all(con)
+    charts(frames)
+    insights(frames)
